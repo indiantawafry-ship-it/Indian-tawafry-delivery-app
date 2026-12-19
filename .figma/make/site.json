@@ -1,0 +1,12 @@
+{
+  "description": "Order from Indian Tawa Fry, Daniyavi \u2014 food delivery across Vadodara, with the delivery staff app and admin dashboard.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  },
+  "title": "Indian Tawa Fry",
+  "language": "en"
+}
