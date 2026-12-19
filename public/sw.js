@@ -2,7 +2,7 @@
 // - App pages: network first, fall back to the cached copy when offline.
 // - Photos, icons and built files: cache first.
 // - Live data (/api/itf): never cached.
-const CACHE = 'itf-v1'
+const CACHE = 'itf-v2' // bump to clear old caches (v1 could hold broken LFS image files)
 const CORE = ['./', 'index.html', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png']
 
 self.addEventListener('install', (e) => {
