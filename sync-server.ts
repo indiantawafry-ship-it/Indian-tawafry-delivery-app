@@ -24,6 +24,21 @@ type Ops = {
 
 const COLLECTIONS = ['orders', 'menu', 'riders', 'preorders'] as const
 
+const RANK: Record<string, number> = { placed: 0, preparing: 1, ready: 2, picked: 3, delivered: 4, cancelled: 4 }
+
+// Two devices can change one order at the same time. An order only ever moves forward,
+// and a customer can only cancel before the restaurant accepts.
+function mergeOrder(old: Entity, next: Entity): Entity {
+  const from = RANK[String(old.status)] ?? 0
+  const to = RANK[String(next.status)] ?? 0
+  const lateCancel = next.status === 'cancelled' && next.cancelReason === 'Cancelled by customer' && old.status !== 'placed'
+  const keepOld = to < from
+  const riderId = next.riderId || old.riderId
+  if (lateCancel || (from === 4 && next.status !== old.status)) return old
+  if (!keepOld) return { ...next, riderId, times: { ...(old.times as object), ...(next.times as object) } }
+  return { ...next, riderId, status: old.status, cancelReason: old.cancelReason, times: { ...(next.times as object), ...(old.times as object) } }
+}
+
 export default function itfSyncServer(): Plugin {
   return {
     name: 'itf-sync-server',
@@ -75,7 +90,7 @@ function attach(middlewares: Connect.Server) {
       const kept = remove.size ? list.filter((e) => !remove.has(e.id)) : list
       for (const item of ops.upsert?.[key] || []) {
         const i = kept.findIndex((e) => e.id === item.id)
-        if (i >= 0) kept[i] = item
+        if (i >= 0) kept[i] = key === 'orders' ? mergeOrder(kept[i], item) : item
         else if (key === 'orders' || key === 'preorders') kept.unshift(item) // newest first
         else kept.push(item)
       }

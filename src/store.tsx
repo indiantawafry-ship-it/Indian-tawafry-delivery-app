@@ -3,7 +3,7 @@ import { MENU, RESTAURANT, AREAS, photoFor, type Diet, type Item } from './data'
 
 export type Portion = 'half' | 'full'
 export type Address = { id: string; label: string; line: string; area: string; landmark: string }
-export type CartLine = { key: string; itemId: string; name: string; portion: Portion; price: number; qty: number; diet?: Diet }
+export type CartLine = { key: string; itemId: string; name: string; portion: Portion; price: number; qty: number; diet?: Diet; unavailable?: boolean }
 export type OrderStatus = 'placed' | 'preparing' | 'ready' | 'picked' | 'delivered' | 'cancelled'
 export type Order = {
   id: string
@@ -155,6 +155,16 @@ function load(): Data {
   return fresh()
 }
 
+/** Cart lines at today's menu price, flagged when the dish is sold out or no longer sold. */
+function priceCart(cart: CartLine[], menu: Item[]): CartLine[] {
+  const byId = new Map(menu.map((m) => [m.id, m]))
+  return cart.map((l) => {
+    const m = byId.get(l.itemId)
+    const price = m && (l.portion === 'half' ? m.half : m.full)
+    return { ...l, name: m?.name || l.name, price: price || l.price, unavailable: !m || !m.available || !!m.preorder || !price }
+  })
+}
+
 export function bill(lines: CartLine[], s: Settings) {
   const itemTotal = lines.reduce((t, l) => t + l.price * l.qty, 0)
   const gst = Math.round((itemTotal * s.gst) / 100)
@@ -189,6 +199,39 @@ function diff(prev: Shared, next: Shared) {
   return changed ? { upsert, remove, settings } : null
 }
 
+type Ops = { upsert?: Record<string, unknown[]>; remove?: Record<string, string[]>; settings?: Settings }
+
+/** Puts changes the server has not confirmed yet back on top of the server's copy. */
+function overlay(state: Shared, queue: Ops[]): Shared {
+  let out = state
+  for (const ops of queue) {
+    const next = { ...out, settings: ops.settings || out.settings } as unknown as Record<string, unknown>
+    for (const key of LISTS) {
+      const gone = new Set(ops.remove?.[key] || [])
+      const list = (out[key] as { id: string }[]).filter((e) => !gone.has(e.id))
+      for (const item of (ops.upsert?.[key] || []) as { id: string }[]) {
+        const i = list.findIndex((e) => e.id === item.id)
+        if (i >= 0) list[i] = item
+        else if (key === 'orders' || key === 'preorders') list.unshift(item)
+        else list.push(item)
+      }
+      next[key] = list
+    }
+    out = next as unknown as Shared
+  }
+  return out
+}
+
+// Changes waiting to reach the server. Kept in storage so an order survives closing the app offline.
+const OUTBOX = 'itf-outbox'
+function readOutbox(): Ops[] {
+  try {
+    return JSON.parse(localStorage.getItem(OUTBOX) || '[]') as Ops[]
+  } catch {
+    return []
+  }
+}
+
 export type SyncStatus = 'connecting' | 'live' | 'local'
 
 function useStoreValue() {
@@ -199,6 +242,32 @@ function useStoreValue() {
   ref.current = data
   const synced = useRef<Shared | null>(null) // last shared state agreed with the server
   const version = useRef(0)
+  const outbox = useRef<Ops[] | null>(null)
+  if (!outbox.current) outbox.current = readOutbox()
+  const sending = useRef(false)
+  const [unsent, setUnsent] = useState(false)
+
+  // Sends queued changes one by one, in order, and keeps retrying until the server confirms them.
+  const flush = useCallback(async () => {
+    const queue = outbox.current!
+    if (sending.current || !synced.current) return
+    sending.current = true
+    try {
+      while (queue.length) {
+        const r = await fetch('api/itf/ops', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin: DEVICE_ID, ...queue[0] }) })
+        if (!r.ok && r.status !== 400) throw new Error('server not ready')
+        if (r.ok) version.current = Math.max(version.current, ((await r.json()) as { version: number }).version)
+        queue.shift()
+        localStorage.setItem(OUTBOX, JSON.stringify(queue))
+      }
+      setUnsent(false)
+    } catch {
+      setUnsent(true)
+      setTimeout(() => void flush(), 2500)
+    } finally {
+      sending.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (skipWrite.current) {
@@ -224,56 +293,80 @@ function useStoreValue() {
   useEffect(() => {
     let es: EventSource | null = null
     let stopped = false
-    const applyRemote = (v: number, state: Shared | null) => {
-      if (!state || v < version.current) return
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const applyRemote = (v: number, state: Shared | null, force = false) => {
+      if (!state || (!force && v < version.current)) return
       version.current = v
-      const fixed = { ...state, menu: fixImg(state.menu) }
-      synced.current = state.menu.some((m, i) => m !== fixed.menu[i]) ? state : fixed // differing paths get re-sent once, fixed
+      const fixed = overlay({ ...state, menu: fixImg(state.menu) }, outbox.current!)
+      synced.current = fixed
       setData((d) => ({ ...d, ...fixed }))
     }
-    ;(async () => {
+    const again = () => {
+      if (stopped) return
+      setSync('connecting')
+      clearTimeout(retry)
+      retry = setTimeout(connect, 3000)
+    }
+    const connect = async () => {
+      es?.close()
+      let r: Response
       try {
-        const r = await fetch('api/itf/state', { cache: 'no-store' })
+        r = await fetch('api/itf/state', { cache: 'no-store' })
+      } catch {
+        return again() // no network: keep trying
+      }
+      if (stopped) return
+      if (r.status >= 500) return again()
+      try {
         if (!r.ok) throw new Error('no sync server')
         const { version: v, state } = (await r.json()) as { version: number; state: Shared | null }
-        if (stopped) return
         if (!state) {
           // First device to connect seeds the shared data with what it has.
           const mine = pickShared(ref.current)
           const res = await fetch('api/itf/ops', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin: DEVICE_ID, replace: mine }) })
           version.current = (await res.json()).version
           synced.current = mine
-        } else applyRemote(v, state)
-        es = new EventSource('api/itf/events')
-        es.onmessage = (e) => {
-          const msg = JSON.parse(e.data) as { version: number; state: Shared | null }
-          applyRemote(msg.version, msg.state)
-        }
-        es.onopen = () => setSync('live')
-        es.onerror = () => setSync((s) => (s === 'live' ? 'connecting' : s))
-        setSync('live')
+        } else applyRemote(v, state, true)
       } catch {
-        if (!stopped) setSync('local')
+        if (!stopped) setSync('local') // hosted without the sync server (e.g. static hosting)
+        return
       }
-    })()
+      if (stopped) return
+      setSync('live')
+      void flush()
+      let first = true
+      es = new EventSource('api/itf/events')
+      es.onopen = () => {
+        first = true
+        setSync('live')
+        void flush()
+      }
+      es.onmessage = (e) => {
+        const msg = JSON.parse(e.data) as { version: number; state: Shared | null }
+        applyRemote(msg.version, msg.state, first)
+        first = false
+      }
+      es.onerror = () => (es?.readyState === EventSource.CLOSED ? again() : setSync('connecting'))
+    }
+    void connect()
     return () => {
       stopped = true
+      clearTimeout(retry)
       es?.close()
     }
-  }, [])
+  }, [flush])
 
-  // Send every local change of shared data to the server straight away.
+  // Queue every local change of shared data and send it straight away.
   useEffect(() => {
     if (!synced.current) return
     const next = pickShared(data)
     const ops = diff(synced.current, next)
     if (!ops) return
     synced.current = next
-    fetch('api/itf/ops', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ origin: DEVICE_ID, ...ops }) })
-      .then((r) => r.json())
-      .then((r: { version: number }) => { if (r.version > version.current) version.current = r.version })
-      .catch(() => setSync('local'))
-  }, [data])
+    outbox.current!.push(ops)
+    localStorage.setItem(OUTBOX, JSON.stringify(outbox.current))
+    void flush()
+  }, [data, flush])
 
   const patch = useCallback((fn: (d: Data) => Partial<Data>) => setData((d) => ({ ...d, ...fn(d) })), [])
   const updateOrder = useCallback(
@@ -324,17 +417,22 @@ function useStoreValue() {
           if (existing) return { cart: d.cart.map((l) => (l.key === key ? { ...l, qty } : l)) }
           return { cart: [...d.cart, { key, itemId: item.id, name: item.name, portion, price, qty, diet: item.diet }] }
         }),
+      removeLine: (key: string) => patch((d) => ({ cart: d.cart.filter((l) => l.key !== key) })),
       clearCart: () => patch(() => ({ cart: [] })),
       reorder: (o: Order) => patch(() => ({ cart: o.lines.map((l) => ({ ...l })) })),
       placeOrder: (payment: 'cod' | 'upi', note: string): string | null => {
         const d = ref.current
         const address = d.customer?.addresses.find((a) => a.id === d.customer?.selected)
         if (!d.customer || !address || !d.cart.length) return null
-        const b = bill(d.cart, d.settings)
-        const n = Math.max(1000, ...d.orders.map((o) => Number(o.id.replace(/\D/g, '')) || 0)) + 1
+        const lines = priceCart(d.cart, d.menu)
+        if (lines.some((l) => l.unavailable) || !d.settings.accepting || !d.settings.areas.includes(address.area)) return null
+        const b = bill(lines, d.settings)
+        const n = Math.max(1000, ...d.orders.map((o) => Number(/^ITF(\d+)/.exec(o.id)?.[1]) || 0)) + 1
+        // The short tail keeps numbers unique when two phones order at the same moment.
+        const tail = Array.from({ length: 2 }, () => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[Math.floor(Math.random() * 32)]).join('')
         const now = Date.now()
         const order: Order = {
-          id: `ITF${n}`, customer: { name: d.customer.name, phone: d.customer.phone }, address, lines: d.cart, ...b, payment, note,
+          id: `ITF${n}-${tail}`, customer: { name: d.customer.name, phone: d.customer.phone }, address, lines: lines.map(({ unavailable: _, ...l }) => l), ...b, payment, note,
           status: 'placed', otp: otp(), prepMins: d.settings.prepMins, createdAt: now, times: { placed: now },
         }
         setData((x) => ({ ...x, orders: [order, ...x.orders], cart: [] }))
@@ -378,7 +476,8 @@ function useStoreValue() {
     [patch, updateOrder],
   )
 
-  return { ...data, ...actions, sync }
+  const cart = useMemo(() => priceCart(data.cart, data.menu), [data.cart, data.menu])
+  return { ...data, ...actions, cart, sync, unsent }
 }
 
 type Store = ReturnType<typeof useStoreValue>

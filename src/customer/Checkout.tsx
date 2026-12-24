@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { useStore, bill } from '../store'
 import { RESTAURANT, money } from '../data'
 import { DietMark, Icon, btn, clock, telHref, useNow } from '../ui'
@@ -25,14 +25,15 @@ const card = 'mx-4 mt-3 rounded-3xl bg-white p-4 ring-1 ring-line'
 /* ---------------- Cart & checkout ---------------- */
 
 export function Cart({ nav, close }: { nav: Nav; close: () => void }) {
-  const { cart, menu, setQty, settings, customer, placeOrder } = useStore()
+  const { cart, menu, setQty, removeLine, settings, customer, placeOrder } = useStore()
   const [note, setNote] = useState('')
   const [pay, setPay] = useState<'cod' | 'upi'>('cod')
   const [placed, setPlaced] = useState<string | null>(null)
   const b = bill(cart, settings)
   const addr = customer?.addresses.find((a) => a.id === customer.selected)
+  const gone = cart.filter((l) => l.unavailable)
   const short = Math.max(0, settings.minOrder - b.itemTotal)
-  const blocked = !settings.accepting ? 'The restaurant is not taking orders right now' : !addr ? 'Add a delivery address' : short > 0 ? `Add ${money(short)} more to place order (minimum ${money(settings.minOrder)})` : ''
+  const blocked = !settings.accepting ? 'The restaurant is not taking orders right now' : !addr ? 'Add a delivery address' : !settings.areas.includes(addr.area) ? `We don't deliver to ${addr.area} right now. Choose another address` : gone.length ? `Remove sold out: ${gone.map((l) => l.name).join(', ')}` : short > 0 ? `Add ${money(short)} more to place order (minimum ${money(settings.minOrder)})` : ''
 
   if (placed) return <Placed id={placed} done={() => { close(); nav.track(placed) }} />
 
@@ -74,11 +75,15 @@ export function Cart({ nav, close }: { nav: Nav; close: () => void }) {
                   <p className="font-bold leading-tight">{l.name}</p>
                   <p className="text-xs text-muted">{it?.half ? (l.portion === 'half' ? 'Half' : 'Full') + ' · ' : ''}{money(l.price)}</p>
                 </div>
+                {l.unavailable ? (
+                  <button onClick={() => removeLine(l.key)} className="h-8 rounded-lg bg-chili-50 px-3 text-xs font-extrabold text-chili ring-1 ring-chili/30">Sold out · Remove</button>
+                ) : (
                 <div className="flex h-8 w-[84px] items-center justify-between rounded-lg bg-leaf-50 text-leaf-800 ring-1 ring-leaf-600/30">
                   <button aria-label={`Remove one ${l.name}`} className="grid h-full w-7 place-items-center" onClick={() => it && setQty(it, l.portion, l.qty - 1)}><Icon name="minus" size={14} stroke={3} /></button>
                   <span className="text-sm font-extrabold">{l.qty}</span>
                   <button aria-label={`Add one ${l.name}`} className="grid h-full w-7 place-items-center" onClick={() => it && setQty(it, l.portion, l.qty + 1)}><Icon name="plus" size={14} stroke={3} /></button>
                 </div>
+                )}
                 <p className="w-14 text-right text-sm font-bold">{money(l.price * l.qty)}</p>
               </div>
             )
@@ -144,8 +149,15 @@ function Row({ k, v, strong }: { k: string; v: string; strong?: boolean }) {
 }
 
 function Placed({ id, done }: { id: string; done: () => void }) {
+  const { unsent } = useStore()
+  const next = useRef(done)
+  next.current = done
+  useEffect(() => {
+    const t = setTimeout(() => next.current(), 2400)
+    return () => clearTimeout(t)
+  }, [])
   return (
-    <div className="leaf-bg absolute inset-0 z-40 flex flex-col items-center justify-center px-8 text-center text-white" onAnimationEnd={(e) => e.animationName === 'rise' && setTimeout(done, 1300)}>
+    <div className="leaf-bg absolute inset-0 z-40 flex flex-col items-center justify-center px-8 text-center text-white">
       <div className="relative grid size-32 place-items-center">
         <span className="anim-burst absolute inset-0 rounded-full bg-haldi/50" />
         <span className="anim-burst absolute inset-0 rounded-full bg-white/40 [animation-delay:0.3s]" />
@@ -154,7 +166,7 @@ function Placed({ id, done }: { id: string; done: () => void }) {
         </span>
       </div>
       <h1 className="anim-rise mt-8 font-display text-3xl font-extrabold [animation-delay:0.4s]">Order placed!</h1>
-      <p className="mt-2 text-white/80">Order #{id.replace('ITF', '')} has been sent to the kitchen.</p>
+      <p className="mt-2 text-white/80">Order #{id.replace('ITF', '')} {unsent ? 'will be sent as soon as you are back online.' : 'has been sent to the kitchen.'}</p>
       <button onClick={done} className="mt-8 text-sm font-bold text-haldi underline underline-offset-4">Track order</button>
     </div>
   )
@@ -171,7 +183,7 @@ const steps = [
 ] as const
 
 export function Track({ id, nav, close }: { id: string; nav: Nav; close: () => void }) {
-  const { orders, riders, cancelByCustomer, reorder } = useStore()
+  const { orders, riders, cancelByCustomer, reorder, unsent } = useStore()
   const now = useNow(10000)
   const o = orders.find((x) => x.id === id)
   if (!o) return null
@@ -192,6 +204,7 @@ export function Track({ id, nav, close }: { id: string; nav: Nav; close: () => v
 
   return (
     <Screen title={`Order #${o.id.replace('ITF', '')}`} sub={`${o.lines.reduce((s, l) => s + l.qty, 0)} items · ${money(o.total)}`} close={close}>
+      {unsent && <p className="flex items-center gap-2 bg-haldi-50 px-4 py-2.5 text-xs font-bold text-amber-900"><Icon name="info" size={15} /> No connection. Your latest change will be sent when you are back online.</p>}
       <TrackMap status={o.status} />
       <div className="relative -mt-8 mx-4 rounded-3xl bg-white p-5 shadow-[0_20px_40px_-20px_rgba(0,0,0,0.3)] ring-1 ring-line">
         <div className="flex items-start justify-between gap-3">
